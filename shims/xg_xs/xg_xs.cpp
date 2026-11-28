@@ -334,8 +334,13 @@ static TextureComputer* impl_from(bx_xg_texture_computer* self) {
  * (ADDR_SW_64KB_R is Reserved on GFX10; the render-target mode is
  * ADDR_SW_64KB_R_X, whose pipe/packer XOR is not public). Both stay E_NOTIMPL.
  */
+/* SW_64KB_S is implemented for the element sizes the RB+ tables specify:
+ * 4-byte (32-bpp RGBA8), 8-byte (BC1/BC4) and 16-byte (BC2/3/5/6H/7) blocks. */
 static bool sw64kb_s_supported(const Rdna2TileQuery* query) {
-    return query->mode == BX_XG_LAYOUT_SW_64KB_S && query->block_bytes == 4u;
+    if (query->mode != BX_XG_LAYOUT_SW_64KB_S) {
+        return false;
+    }
+    return query->block_bytes == 4u || query->block_bytes == 8u || query->block_bytes == 16u;
 }
 
 /* Bit-interleave one axis into a 32-bpp 64 KiB standard-swizzle tile. */
@@ -352,19 +357,71 @@ static uint32_t sw64kb_s_pdep(uint32_t value, uint32_t mask) {
 }
 
 /*
- * Intra-64KiB-tile BYTE offset for SW_64KB_S at 32 bpp.
+ * Per-element-size SW_64KB_S parameters, derived from the AddrLib RB+ tables
+ * (GFX10_SW_64K_S_RBPLUS_PATINFO, MIT). For a 64 KiB tile the intra-tile byte
+ * offset of block (x, y) is pdep(x, x_mask) | pdep(y, y_mask), where x/y are
+ * BLOCK indices (one 4x4 texel block for BC, one texel for 32 bpp).
  *
- * 0xAA8F is the D3D12 xBytes mask: it spreads xBytes (= x * 4) over address
- * bits 0..3, 7, 9, 11, 13, 15. 0x5570 is the y mask: y over bits 4, 5, 6, 8,
- * 10, 12, 14. Scattering 128x128 texels this way yields 16384 distinct byte
- * offsets, each 4-byte aligned and inside the 64 KiB tile, so the mapping is a
- * bijection on the tile - checked exhaustively while implementing this.
+ * The masks below were expanded by hand from the nibble tables
+ * GFX10_SW_PATTERN_NIBBLE01/2/3 at the patinfo indices the RB+ table selects
+ * for each elemLog2 (2 -> 4 B, 3 -> 8 B, 4 -> 16 B). At 32 bpp the x mask
+ * 0xAA8C equals Microsoft's public D3D12 xBytesMask 0xAA8F with the two
+ * intra-texel byte bits (0x3) removed, and the y mask 0x5570 matches D3D12
+ * exactly - two independent public sources agreeing, which is why S is the
+ * mode implemented. The 8 B and 16 B rows come from AddrLib alone.
+ *
+ * Each row was checked to be a bijection over its tile: 4 B -> 128x128
+ * texels, 8 B -> 128x64 blocks, 16 B -> 64x64 blocks, every offset distinct,
+ * block-aligned and inside the 64 KiB tile.
  */
-static uint32_t sw64kb_s_offset_32bpp(uint32_t x, uint32_t y) {
-    return sw64kb_s_pdep(x * 4u, 0xAA8Fu) | sw64kb_s_pdep(y, 0x5570u);
+struct Sw64kbSParams {
+    uint32_t block_bytes;
+    uint32_t x_mask;
+    uint32_t y_mask;
+    uint32_t tile_blocks_x;
+    uint32_t tile_blocks_y;
+};
+
+static bool sw64kb_s_params(uint32_t block_bytes, Sw64kbSParams* out) {
+    if (!out) {
+        return false;
+    }
+    switch (block_bytes) {
+        case 4u:
+            *out = Sw64kbSParams{4u, 0xAA8Cu, 0x5570u, 128u, 128u};
+            return true;
+        case 8u:
+            *out = Sw64kbSParams{8u, 0xAAC8u, 0x5530u, 128u, 64u};
+            return true;
+        case 16u:
+            *out = Sw64kbSParams{16u, 0xAAC0u, 0x5530u, 64u, 64u};
+            return true;
+        default:
+            return false;
+    }
 }
 
-/* Validates the tile request and, for SW_64KB_S at 32 bpp, fills `offset`. */
+/* Intra-64KiB-tile BYTE offset for SW_64KB_S, for any supported block size. */
+static uint32_t sw64kb_s_offset(const Sw64kbSParams* params, uint32_t x, uint32_t y) {
+    return sw64kb_s_pdep(x, params->x_mask) | sw64kb_s_pdep(y, params->y_mask);
+}
+
+static bool sw64kb_s_params_for(uint32_t block_bytes, Sw64kbSParams* out) {
+    Sw64kbSParams ignored{};
+    return sw64kb_s_params(block_bytes, out ? out : &ignored);
+}
+
+/* The 64 KiB tile every named tiled mode occupies. */
+constexpr uint32_t kTileBytes = 64u * 1024u;
+
+/* True when this object is a tiled resource whose addressing is implemented:
+ * SW_64KB_S, exactly one mip and one array slice, over a supported element
+ * size. Everything else stays E_NOTIMPL and is logged by reject_if_tiled. */
+static bool tiled_addressing_ok(const Resolved* resolved) {
+    return resolved->layout == BX_XG_LAYOUT_SW_64KB_S && resolved->mip_levels == 1u &&
+           resolved->array_size == 1u && sw64kb_s_params_for(resolved->block_bytes, nullptr);
+}
+
 static HRESULT rdna2_sw64kb_prepare(const Rdna2TileQuery* query, uint32_t* offset) {
     if (offset) *offset = 0u;
     if (!query || query->mip_width == 0u || query->mip_height == 0u || query->block_bytes == 0u) {
@@ -383,11 +440,16 @@ static HRESULT rdna2_sw64kb_prepare(const Rdna2TileQuery* query, uint32_t* offse
     if (!sw64kb_s_supported(query) || !offset) {
         return E_NOTIMPL;
     }
-    /* 32 bpp: one 64 KiB tile covers 128x128 texels. */
-    if (query->texel_x >= 128u || query->texel_y >= 128u) {
+    Sw64kbSParams params{};
+    if (!sw64kb_s_params(query->block_bytes, &params)) {
+        return E_NOTIMPL;
+    }
+    /* One 64 KiB tile covers params.tile_blocks_x * params.tile_blocks_y
+     * blocks (texels for 32 bpp, 4x4 blocks for BC). */
+    if (query->texel_x >= params.tile_blocks_x || query->texel_y >= params.tile_blocks_y) {
         return E_INVALIDARG;
     }
-    *offset = sw64kb_s_offset_32bpp(query->texel_x, query->texel_y);
+    *offset = sw64kb_s_offset(&params, query->texel_x, query->texel_y);
     return S_OK;
 }
 
@@ -395,32 +457,22 @@ static HRESULT reject_if_tiled(const TextureComputer* obj, uint32_t slot, const 
     if (obj->resolved.layout == BX_XG_LAYOUT_LINEAR) {
         return S_OK;
     }
-    Rdna2TileQuery query{};
-    query.mode = obj->resolved.layout;
-    query.mip_width = obj->resolved.width;
-    query.mip_height = obj->resolved.height;
-    query.block_bytes = obj->resolved.block_bytes;
-    query.texel_x = 0u;
-    query.texel_y = 0u;
-    /* Single mip only: the mip tail is adapter-specific, so a multi-mip S
-     * layout is out of scope here and still reports E_NOTIMPL. */
-    uint32_t offset = 0u;
-    const bool single_mip = obj->resolved.mip_levels == 1u && obj->resolved.array_size == 1u;
-    const HRESULT hr = single_mip ? rdna2_sw64kb_prepare(&query, &offset) : E_NOTIMPL;
-    (void)offset;
-    if (hr == E_NOTIMPL) {
-        const Rdna2TileMode* mode = nullptr;
-        for (const Rdna2TileMode& candidate : kRdna2TileModes) {
-            if (candidate.mode == obj->resolved.layout) {
-                mode = &candidate;
-                break;
-            }
-        }
-        char label[80];
-        std::snprintf(label, sizeof(label), "%s %s", method, mode && mode->name ? mode->name : "SW_64KB");
-        BX_VTABLE_STUB_LOG("IXGTextureAddressComputer", slot, label);
+    /* SW_64KB_S, one mip, one slice, supported element size: implemented.
+     * Everything else named is still E_NOTIMPL, and the log records which. */
+    if (tiled_addressing_ok(&obj->resolved)) {
+        return S_OK;
     }
-    return hr;
+    const Rdna2TileMode* mode = nullptr;
+    for (const Rdna2TileMode& candidate : kRdna2TileModes) {
+        if (candidate.mode == obj->resolved.layout) {
+            mode = &candidate;
+            break;
+        }
+    }
+    char label[80];
+    std::snprintf(label, sizeof(label), "%s %s", method, mode && mode->name ? mode->name : "SW_64KB");
+    BX_VTABLE_STUB_LOG("IXGTextureAddressComputer", slot, label);
+    return E_NOTIMPL;
 }
 
 static HRESULT measure_mip(const Resolved* resolved, uint32_t mip, Placement* place) {
@@ -496,6 +548,38 @@ static HRESULT build_linear_table(TextureComputer* obj) {
     }
     obj->slice_stride = cursor;
     obj->stored_mips = obj->resolved.mip_levels;
+    return S_OK;
+}
+
+/*
+ * Placement table for an implemented tiled resource. A single 64 KiB tile
+ * holds one mip, so the "row" of the tile is one row of blocks and the tile's
+ * slice stride is exactly kTileBytes. Choosing these numbers lets the existing
+ * size, layout and offset code report the tile while the element addresses
+ * still come from rdna2_sw64kb_prepare.
+ */
+static HRESULT build_tiled_table(TextureComputer* obj) {
+    if (obj->resolved.layout == BX_XG_LAYOUT_LINEAR) {
+        return S_OK;
+    }
+    if (!tiled_addressing_ok(&obj->resolved)) {
+        return S_OK; /* rejected per call, with the stub log */
+    }
+    Sw64kbSParams params{};
+    if (!sw64kb_s_params(obj->resolved.block_bytes, &params)) {
+        return E_INVALIDARG;
+    }
+    MipInfo* info = &obj->mips[0];
+    info->offset = 0u;
+    info->logical_width = obj->resolved.width;
+    info->logical_height = obj->resolved.height;
+    info->footprint_width = params.tile_blocks_x * obj->resolved.block_w;
+    info->footprint_height = params.tile_blocks_y * obj->resolved.block_h;
+    info->row_pitch = params.tile_blocks_x * params.block_bytes;
+    info->row_count = params.tile_blocks_y;
+    info->row_bytes = info->row_pitch;
+    obj->slice_stride = kTileBytes;
+    obj->stored_mips = 1u;
     return S_OK;
 }
 
@@ -780,6 +864,61 @@ static HRESULT image_and_resource_pitch(
     return S_OK;
 }
 
+/*
+ * Copy one subresource of an implemented tiled SW_64KB_S resource, in swizzle
+ * order. The image is tight rows of blocks (4x4 blocks for BC, one texel per
+ * block for 32 bpp); each block lands at its AddrLib S offset inside the
+ * 64 KiB tile. `to_resource` selects the direction.
+ */
+static HRESULT copy_tiled_sw64kb_s(
+    const Resolved* resolved,
+    bool to_resource,
+    uint8_t* resource,
+    uint64_t resource_size,
+    const uint8_t* image,
+    uint64_t image_size,
+    uint64_t image_row_pitch,
+    uint64_t image_depth_pitch
+) {
+    Sw64kbSParams params{};
+    if (!sw64kb_s_params(resolved->block_bytes, &params)) {
+        return E_NOTIMPL;
+    }
+    const uint32_t blocks_w = div_up_u32(resolved->width, resolved->block_w);
+    const uint32_t blocks_h = div_up_u32(resolved->height, resolved->block_h);
+    if (blocks_w == 0u || blocks_h == 0u || blocks_w > params.tile_blocks_x ||
+        blocks_h > params.tile_blocks_y) {
+        return E_INVALIDARG;
+    }
+    const uint64_t tight_row = uint64_t(blocks_w) * resolved->block_bytes;
+    const uint64_t tight_depth = uint64_t(blocks_h) * resolved->block_bytes;
+    const uint64_t row_pitch = image_row_pitch == 0u ? tight_row : image_row_pitch;
+    if (row_pitch < tight_row) {
+        return E_INVALIDARG;
+    }
+    if (image_depth_pitch != 0u && image_depth_pitch < tight_depth) {
+        return E_INVALIDARG;
+    }
+    for (uint32_t by = 0; by < blocks_h; ++by) {
+        for (uint32_t bx = 0; bx < blocks_w; ++bx) {
+            const uint64_t byte_col = uint64_t(bx) * resolved->block_bytes;
+            const uint64_t image_off = uint64_t(by) * row_pitch + byte_col;
+            const uint64_t tile_off = uint64_t(sw64kb_s_offset(&params, bx, by));
+            const uint64_t end = image_off + resolved->block_bytes;
+            if (end > image_size || tile_off + resolved->block_bytes > resource_size ||
+                tile_off + resolved->block_bytes > kTileBytes) {
+                return E_INVALIDARG;
+            }
+            if (to_resource) {
+                std::memcpy(resource + tile_off, image + image_off, resolved->block_bytes);
+            } else {
+                std::memcpy(resource + image_off, image + tile_off, resolved->block_bytes);
+            }
+        }
+    }
+    return S_OK;
+}
+
 static ULONG WINAPI computer_add_ref(bx_xg_texture_computer* self) {
     if (!self) {
         return 0u;
@@ -893,7 +1032,9 @@ static HRESULT WINAPI computer_get_resource_base_alignment_bytes(bx_xg_texture_c
     if (tiled != S_OK) {
         return tiled;
     }
-    *alignment_bytes = kPlacementAlignment;
+    /* An implemented tiled resource must start on a tile boundary; a linear
+     * one only needs the placement alignment. */
+    *alignment_bytes = tiled_addressing_ok(&obj->resolved) ? kTileBytes : kPlacementAlignment;
     return S_OK;
 }
 
@@ -949,8 +1090,9 @@ static HRESULT WINAPI computer_get_texel_element_offset_bytes(
     }
     if (obj->resolved.layout != BX_XG_LAYOUT_LINEAR) {
         /* Tiled: a single 64 KiB tile at offset 0, so the element offset is the
-         * intra-tile swizzled offset. Only SW_64KB_S at 32 bpp reaches here;
-         * reject_if_tiled already returned E_NOTIMPL for every other tiled mode. */
+         * intra-tile swizzled offset. Only SW_64KB_S reaches here (32 bpp and
+         * the BC block sizes); reject_if_tiled already returned E_NOTIMPL for
+         * every other tiled mode. */
         if (array_slice != 0u || mip_level != 0u) {
             return E_NOTIMPL;
         }
@@ -1011,6 +1153,14 @@ static HRESULT WINAPI computer_copy_into_subresource(
     if (tiled != S_OK) {
         return tiled;
     }
+    if (tiled_addressing_ok(&obj->resolved)) {
+        if (subresource != 0u) {
+            return E_INVALIDARG;
+        }
+        return copy_tiled_sw64kb_s(
+            &obj->resolved, true, static_cast<uint8_t*>(destination), destination_size,
+            static_cast<const uint8_t*>(source), source_size, source_row_pitch, source_depth_pitch);
+    }
     Placement place{};
     const HRESULT placed = placement_from_index(obj, subresource, 0, &place);
     if (placed != S_OK) {
@@ -1055,6 +1205,14 @@ static HRESULT WINAPI computer_copy_from_subresource(
     const HRESULT tiled = reject_if_tiled(obj, kSlotCopyFromSubresource, "CopyFromSubresource");
     if (tiled != S_OK) {
         return tiled;
+    }
+    if (tiled_addressing_ok(&obj->resolved)) {
+        if (subresource != 0u) {
+            return E_INVALIDARG;
+        }
+        return copy_tiled_sw64kb_s(
+            &obj->resolved, false, static_cast<uint8_t*>(destination), destination_size,
+            static_cast<const uint8_t*>(source), source_size, destination_row_pitch, destination_depth_pitch);
     }
     Placement place{};
     const HRESULT placed = placement_from_index(obj, subresource, 0, &place);
@@ -1118,7 +1276,10 @@ HRESULT WINAPI XGCreateTextureComputer(const bx_xg_resource_desc* desc, void** c
     obj->iface.lpVtbl = &kVtbl;
     obj->refcount = 1;
     obj->resolved = resolved;
-    const HRESULT built = build_linear_table(obj);
+    HRESULT built = build_linear_table(obj);
+    if (built == S_OK) {
+        built = build_tiled_table(obj);
+    }
     if (built != S_OK) {
         HeapFree(GetProcessHeap(), 0, obj);
         return built;
