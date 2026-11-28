@@ -29,6 +29,15 @@ class SlugTests(unittest.TestCase):
         slugs = docs_hygiene.markdown_slugs("### foo_bar-baz\n")
         self.assertIn("foo_bar-baz", slugs)
 
+    def test_link_in_heading_slugs_its_text_only(self):
+        # GitHub renders README's "## Active milestone — [M2 ...](https://...)"
+        # as #active-milestone--m2-..., without the URL.
+        slugs = docs_hygiene.markdown_slugs(
+            "## Active milestone — [M2](https://example.com/m/18)\n"
+            "## Setup [guide](other.md) notes\n"
+        )
+        self.assertEqual(slugs, {"active-milestone--m2", "setup-guide-notes"})
+
     def test_duplicate_headings(self):
         body = "# Setup\n\n# Setup\n\n# Setup\n"
         slugs = docs_hygiene.markdown_slugs(body)
