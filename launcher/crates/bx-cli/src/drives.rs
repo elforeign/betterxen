@@ -122,7 +122,6 @@ pub fn map_xbox_drives(prefix: &Path, package_dir: &Path) -> Result<Vec<Mapping>
         .map_err(|e| format!("cannot create {}: {e}", temp_dir.display()))?;
 
     let mut owned = read_manifest(&dosdevices)?;
-    let mut changed = false;
     let mut mappings = Vec::new();
     for (letter, target) in [
         ('g', package_dir.to_path_buf()),
@@ -146,12 +145,18 @@ pub fn map_xbox_drives(prefix: &Path, package_dir: &Path) -> Result<Vec<Mapping>
         };
         let mapping = match current {
             None => {
+                // Record ownership before the link exists, so a failed manifest write can
+                // never leave a link this tool made but did not record (as in #573).
+                owned.insert(letter, target.clone());
+                write_manifest(&dosdevices, &owned)?;
                 relink(&dosdevices, &link, &target)
                     .map_err(|e| format!("cannot create {}: {e}", link.display()))?;
                 Mapping::Created(letter, target.clone())
             }
             Some(current) if current == target => Mapping::Unchanged(letter, target.clone()),
             Some(current) if owned.get(&letter) == Some(&current) => {
+                owned.insert(letter, target.clone());
+                write_manifest(&dosdevices, &owned)?;
                 relink(&dosdevices, &link, &target)
                     .map_err(|e| format!("cannot replace {}: {e}", link.display()))?;
                 Mapping::Retargeted(letter, target.clone())
@@ -165,14 +170,7 @@ pub fn map_xbox_drives(prefix: &Path, package_dir: &Path) -> Result<Vec<Mapping>
                 continue;
             }
         };
-        if matches!(mapping, Mapping::Created(..) | Mapping::Retargeted(..)) {
-            owned.insert(letter, target);
-            changed = true;
-        }
         mappings.push(mapping);
-    }
-    if changed {
-        write_manifest(&dosdevices, &owned)?;
     }
     Ok(mappings)
 }
@@ -300,5 +298,29 @@ mod tests {
         let t = TempDir::new("badmanifest");
         fs::write(t.prefix().join("dosdevices").join(MANIFEST), "g /x\n").unwrap();
         assert!(map_xbox_drives(&t.prefix(), &t.game()).is_err());
+    }
+
+    #[test]
+    fn a_failed_manifest_write_leaves_no_unrecorded_link() {
+        let t = TempDir::new("orphan");
+        // No manifest to read, but writing one fails: a dangling link into a missing directory.
+        let manifest = t.prefix().join("dosdevices").join(MANIFEST);
+        symlink(t.0.join("missing-dir/x"), &manifest).unwrap();
+        assert!(map_xbox_drives(&t.prefix(), &t.game()).is_err());
+        assert!(
+            fs::symlink_metadata(t.link('g')).is_err(),
+            "g: made but not recorded"
+        );
+        // Once the manifest can be written, the drives are created and owned as usual.
+        fs::remove_file(&manifest).unwrap();
+        map_xbox_drives(&t.prefix(), &t.game()).unwrap();
+        let other = t.0.join("other-game");
+        fs::create_dir_all(&other).unwrap();
+        let again = map_xbox_drives(&t.prefix(), &other).unwrap();
+        assert!(
+            matches!(&again[0], Mapping::Retargeted('g', _)),
+            "{:?}",
+            again[0]
+        );
     }
 }
