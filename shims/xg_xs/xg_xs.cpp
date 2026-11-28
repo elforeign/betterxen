@@ -899,13 +899,17 @@ static HRESULT copy_tiled_sw64kb_s(
     if (image_depth_pitch != 0u && image_depth_pitch < tight_depth) {
         return E_INVALIDARG;
     }
+    /* CopyFromSubresource passes the caller's image as `resource` and the tiled
+     * resource as `image`, so the bound for each offset follows the direction. */
+    const uint64_t tiled_size = to_resource ? resource_size : image_size;
+    const uint64_t linear_size = to_resource ? image_size : resource_size;
     for (uint32_t by = 0; by < blocks_h; ++by) {
         for (uint32_t bx = 0; bx < blocks_w; ++bx) {
             const uint64_t byte_col = uint64_t(bx) * resolved->block_bytes;
             const uint64_t image_off = uint64_t(by) * row_pitch + byte_col;
             const uint64_t tile_off = uint64_t(sw64kb_s_offset(&params, bx, by));
             const uint64_t end = image_off + resolved->block_bytes;
-            if (end > image_size || tile_off + resolved->block_bytes > resource_size ||
+            if (end > linear_size || tile_off + resolved->block_bytes > tiled_size ||
                 tile_off + resolved->block_bytes > kTileBytes) {
                 return E_INVALIDARG;
             }
